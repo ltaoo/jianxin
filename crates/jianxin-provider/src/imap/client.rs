@@ -62,6 +62,8 @@ pub struct MailboxStatus {
 ///
 /// One instance per operation — connections are cheap to open and this keeps
 /// everything stateless (and therefore trivially shareable across threads).
+/// Drop closes the socket without LOGOUT: after a failed command, a delayed
+/// response would trip imap 2.4's tag assertion while waiting for LOGOUT.
 pub struct ImapClient {
     session: imap::Session<IdentityStream>,
 }
@@ -104,12 +106,6 @@ impl Read for IdentityStream {
 impl Write for IdentityStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.inner.write(buf) }
     fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
-}
-
-impl Drop for ImapClient {
-    fn drop(&mut self) {
-        let _ = self.session.logout();
-    }
 }
 
 /// XOAUTH2 SASL mechanism for `AUTHENTICATE`.
@@ -356,8 +352,8 @@ mod identity_tests {
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             stream.write_all(b"* OK test server\r\n").unwrap();
-            let commands = if advertise_id { vec!["LOGIN", "CAPABILITY", "ID", "SELECT", "LOGOUT"] }
-                else { vec!["LOGIN", "CAPABILITY", "SELECT", "LOGOUT"] };
+            let commands = if advertise_id { vec!["LOGIN", "CAPABILITY", "ID", "SELECT"] }
+                else { vec!["LOGIN", "CAPABILITY", "SELECT"] };
             for expected in commands {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -372,11 +368,11 @@ mod identity_tests {
                     stream.write_all(b"* ID (\"name\" \"test server\")\r\n").unwrap();
                 } else if expected == "SELECT" {
                     stream.write_all(b"* 1 EXISTS\r\n").unwrap();
-                } else if expected == "LOGOUT" {
-                    stream.write_all(b"* BYE goodbye\r\n").unwrap();
                 }
                 write!(stream, "{tag} OK completed\r\n").unwrap();
             }
+            let mut line = String::new();
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0);
         });
         let cfg = serde_json::from_value(serde_json::json!({
             "email": "test@example.com", "auth": {"type": "password", "password": "test"}
@@ -394,6 +390,67 @@ mod identity_tests {
 
     #[test]
     fn skips_identity_when_unsupported() { verify_identity(false); }
+
+    fn verify_drop_after_failed_command(malformed: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (failed, failure) = std::sync::mpsc::channel();
+        let (replied, reply) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            stream.write_all(b"* OK test server\r\n").unwrap();
+            for expected in ["LOGIN", "CAPABILITY", "SELECT"] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut fields = line.split_whitespace();
+                let tag = fields.next().unwrap();
+                assert_eq!(fields.next().unwrap(), expected);
+                if expected == "SELECT" {
+                    if malformed {
+                        stream.write_all(b"* UNKNOWN response\r\n").unwrap();
+                    }
+                    failure.recv_timeout(Duration::from_secs(5)).unwrap();
+                    write!(stream, "{tag} OK delayed response\r\n").unwrap();
+                    replied.send(()).unwrap();
+                } else {
+                    if expected == "CAPABILITY" {
+                        stream.write_all(b"* CAPABILITY IMAP4rev1\r\n").unwrap();
+                    }
+                    write!(stream, "{tag} OK completed\r\n").unwrap();
+                }
+            }
+            let mut line = String::new();
+            // Closing with unread response bytes can reset TCP instead of sending EOF.
+            match reader.read_line(&mut line) {
+                Ok(count) => assert_eq!(count, 0, "failed session must close without LOGOUT"),
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+            }
+            assert!(line.is_empty());
+        });
+        let cfg = serde_json::from_value(serde_json::json!({
+            "email": "test@example.com", "auth": {"type": "password", "password": "test"}
+        })).unwrap();
+        let auth = crate::auth::ConfigAuth::from_account(&cfg);
+        let endpoint = ImapEndpoint::new("127.0.0.1", port, TlsMode::None, Duration::from_millis(200));
+        let mut client = ImapClient::connect(&endpoint, &auth).unwrap();
+        assert!(client.select("INBOX").is_err());
+        failed.send(()).unwrap();
+        reply.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn drop_after_timeout_does_not_read_the_previous_commands_response() {
+        verify_drop_after_failed_command(false);
+    }
+
+    #[test]
+    fn drop_after_parse_error_does_not_read_the_previous_commands_response() {
+        verify_drop_after_failed_command(true);
+    }
 }
 
 /// Translate an `imap` crate error into the unified error model.
