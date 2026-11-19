@@ -66,6 +66,7 @@ pub struct MailboxStatus {
 /// response would trip imap 2.4's tag assertion while waiting for LOGOUT.
 pub struct ImapClient {
     session: imap::Session<IdentityStream>,
+    capabilities: imap::types::ZeroCopy<imap::types::Capabilities>,
 }
 
 // imap-proto 0.10 cannot parse untagged ID responses. Discard only those
@@ -163,7 +164,8 @@ impl ImapClient {
 
         // RFC 2971: NetEase requires client identification before SELECT.
         // Never send the extension to servers which do not advertise it.
-        if session.capabilities().map_err(imap_err)?.has_str("ID") {
+        let capabilities = session.capabilities().map_err(imap_err)?;
+        if capabilities.has_str("ID") {
             identifying.store(true, Ordering::Relaxed);
             let result = session.run_command_and_check_ok(concat!(
                 "ID (\"name\" \"jianxin\" \"version\" \"",
@@ -174,7 +176,7 @@ impl ImapClient {
             result.map_err(imap_err)?;
         }
 
-        Ok(Self { session })
+        Ok(Self { session, capabilities })
     }
 
     // --- folders ----------------------------------------------------------
@@ -215,11 +217,9 @@ impl ImapClient {
     /// `THREAD=REFERENCES` (RFC 5256) or `X-GM-EXT-1` (Gmail extensions).
     /// Servers see an unknown atom as a missing one, so this is safe to call
     /// speculatively.
-    pub fn has_capability(&mut self, name: &str) -> bool {
-        self.session
-            .capabilities()
-            .map(|caps| caps.has_str(name))
-            .unwrap_or(false)
+    pub fn has_capability(&self, name: &str) -> bool {
+        // Reuse the post-login response; swallowing a failed command desynchronizes the session.
+        self.capabilities.has_str(name)
     }
 
     /// `UID SEARCH <criteria>` as a sorted uid list.
@@ -380,6 +380,10 @@ mod identity_tests {
         let auth = crate::auth::ConfigAuth::from_account(&cfg);
         let endpoint = ImapEndpoint::new("127.0.0.1", port, TlsMode::None, Duration::from_secs(5));
         let mut client = ImapClient::connect(&endpoint, &auth).unwrap();
+        assert_eq!(client.has_capability("ID"), advertise_id);
+        assert!(client.has_capability("IMAP4rev1"));
+        assert!(!client.has_capability("X-GM-EXT-1"));
+        assert_eq!(client.has_capability("ID"), advertise_id);
         assert_eq!(client.select("INBOX").unwrap().exists, 1);
         drop(client);
         server.join().unwrap();

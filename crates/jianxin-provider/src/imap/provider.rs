@@ -362,12 +362,13 @@ impl MailProvider for GenericImapProvider {
         };
 
         let mut out = MessagePage::default();
-        let mut client = self.connect()?;
         for folder in folders {
             if out.messages.len() >= limit {
                 out.has_more = true;
                 break;
             }
+            // A failed command may leave a delayed response; never reuse it for another folder.
+            let mut client = self.connect()?;
             if client.select(&folder.remote_id).is_err() {
                 continue;
             }
@@ -562,6 +563,66 @@ fn parse_cursor(cursor: &str) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_discards_a_failed_session_before_the_next_folder() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for commands in [
+                vec!["LOGIN", "CAPABILITY", "LIST"],
+                vec!["LOGIN", "CAPABILITY", "SELECT"],
+                vec!["LOGIN", "CAPABILITY", "SELECT", "UID SEARCH"],
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                stream.write_all(b"* OK test server\r\n").unwrap();
+                for expected in commands {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let (tag, command) = line.split_once(' ').expect(expected);
+                    assert!(command.starts_with(expected), "unexpected command: {line}");
+                    match expected {
+                        "CAPABILITY" => stream.write_all(b"* CAPABILITY IMAP4rev1\r\n").unwrap(),
+                        "LIST" => stream.write_all(concat!(
+                            "* LIST () \"/\" \"INBOX\"\r\n",
+                            "* LIST () \"/\" \"Archive\"\r\n",
+                        ).as_bytes()).unwrap(),
+                        "SELECT" if command.contains("INBOX") => {
+                            // The parser returns early, leaving the tagged completion unread.
+                            stream.write_all(b"* UNKNOWN response\r\n").unwrap();
+                        }
+                        "SELECT" => stream.write_all(b"* 0 EXISTS\r\n").unwrap(),
+                        "UID SEARCH" => stream.write_all(b"* SEARCH\r\n").unwrap(),
+                        _ => {}
+                    }
+                    write!(stream, "{tag} OK completed\r\n").unwrap();
+                }
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(count) => assert_eq!(count, 0, "session must close: {line}"),
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+                }
+            }
+        });
+        let config: AccountConfig = serde_json::from_value(serde_json::json!({
+            "email": "test@example.com", "auth": {"type": "password", "password": "test"}
+        })).unwrap();
+        let provider = GenericImapProvider::new(
+            config.to_account(),
+            ImapEndpoint::new("127.0.0.1", port, TlsMode::None, Duration::from_secs(5)),
+            SmtpEndpoint::new("127.0.0.1", 25, TlsMode::None, Duration::from_secs(5)),
+            Arc::new(ConfigAuth::from_account(&config)),
+            None,
+            SyncSettings::default(),
+        );
+        assert!(provider.search(&SearchQuery::text("test")).unwrap().messages.is_empty());
+        server.join().unwrap();
+    }
 
     #[test]
     fn parses_full_cursor() {
