@@ -24,7 +24,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$build_dir/Jianxin.iconset" -o "$app_dir/Contents/Resources/Jianxin.icns"
 swiftc -Osize -module-cache-path "$build_dir/module-cache" -framework AppKit -framework UserNotifications \
-  -target "$(uname -m)-apple-macos11.0" platform/macos/Jianxin.swift -o "$app_dir/Contents/MacOS/Jianxin"
+  -target "$(uname -m)-apple-macos11.0" platform/macos/DesktopLog.swift platform/macos/Jianxin.swift -o "$app_dir/Contents/MacOS/Jianxin"
 codesign --force --sign - --identifier com.jianxin.mail.desktop "$app_dir/Contents/Resources/jianxin-desktop"
 codesign --force --sign - --identifier com.jianxin.mail "$app_dir"
 codesign --verify --deep --strict "$app_dir"

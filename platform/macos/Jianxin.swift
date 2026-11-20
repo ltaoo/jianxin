@@ -6,7 +6,6 @@ import Darwin
 let arguments = Array(CommandLine.arguments.dropFirst())
 let helperMode = arguments.first?.hasPrefix("--") == true
 let application = NSApplication.shared
-application.setActivationPolicy(.accessory)
 let center = UNUserNotificationCenter.current()
 
 func fail(_ message: String) -> Never {
@@ -62,18 +61,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
         let logURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/jianxin/jianxin-app.log")
-        try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: logURL.path) {
-            FileManager.default.createFile(atPath: logURL.path, contents: nil)
-        }
-        if let log = try? FileHandle(forWritingTo: logURL) {
-            log.seekToEndOfFile()
-            process.standardOutput = log
-            process.standardError = log
-        }
+        let log = openDesktopLog(logURL)
+        captureDesktopOutput(process, log: log)
         let ownsDesktop = desktopProcess == nil || desktopProcess?.isRunning == false
         if ownsDesktop {
-            process.terminationHandler = { _ in
+            process.terminationHandler = { child in
+                let reason = child.terminationReason == .uncaughtSignal ? "signal" : "exit"
+                let line = "\(Date()) desktop pid=\(child.processIdentifier) \(reason)=\(child.terminationStatus)\n"
+                try? log?.write(contentsOf: Data(line.utf8))
                 DispatchQueue.main.async {
                     if self.terminating { NSApplication.shared.reply(toApplicationShouldTerminate: true) }
                     else { NSApplication.shared.terminate(nil) }
@@ -181,6 +176,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 }
 
-let delegate = AppDelegate()
-application.delegate = delegate
-application.run()
+@main
+struct Jianxin {
+    static let delegate = AppDelegate()
+    static func main() {
+        application.setActivationPolicy(.accessory)
+        application.delegate = delegate
+        application.run()
+    }
+}

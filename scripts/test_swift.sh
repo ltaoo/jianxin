@@ -16,3 +16,8 @@ swiftc -module-cache-path "$build_dir/module-cache" \
     "$project_root/tests/mobile/swift/ProtocolTests.swift" \
     -o "$build_dir/protocol-tests"
 "$build_dir/protocol-tests" "$project_root/tests/mobile/fixtures/config.json"
+swiftc -module-cache-path "$build_dir/module-cache" \
+    "$project_root/platform/macos/DesktopLog.swift" \
+    "$project_root/tests/macos/DesktopLogTests.swift" \
+    -o "$build_dir/desktop-log-tests"
+"$build_dir/desktop-log-tests"
